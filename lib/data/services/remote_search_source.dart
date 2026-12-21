@@ -5,6 +5,7 @@ import 'package:dio/dio.dart';
 import '../models/resource.dart';
 import 'dio_factory.dart';
 import 'resource_source.dart';
+import 'search_result_cache.dart';
 
 /// 通用远程搜索源，兼容 PanSou（github.com/fish2018/pansou）协议：
 /// 优先 POST /api/search {"kw": "..."}，对只支持旧式 GET /api/search?kw=
@@ -41,19 +42,24 @@ class RemoteSearchSource implements ResourceSource {
   @override
   int get trustScore => 64;
 
+  SearchResultCache? _resultCache;
+  SearchResultCache get _cache => _resultCache ??= SearchResultCache();
+
   @override
-  Future<SourceSearchResult> search(String query) async {
+  Future<SourceSearchResult> search(String query) {
     if (baseUrl.isEmpty) {
-      return SourceSearchResult(
-        sourceId: id,
-        sourceLabel: label,
-        resources: const [],
-        total: 0,
-        elapsedMs: 0,
+      return Future.value(
+        SourceSearchResult(
+          sourceId: id,
+          sourceLabel: label,
+          resources: const [],
+          total: 0,
+          elapsedMs: 0,
+        ),
       );
     }
     final kw = query.trim();
-    return _searchRemote(kw);
+    return _cache.search(kw, () => _searchRemote(kw));
   }
 
   Future<SourceSearchResult> _searchRemote(String kw) async {

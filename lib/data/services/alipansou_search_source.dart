@@ -8,6 +8,7 @@ import 'package:pointycastle/export.dart';
 import '../models/resource.dart';
 import 'dio_factory.dart';
 import 'resource_source.dart';
+import 'search_result_cache.dart';
 
 class AlipansouSearchSource implements ResourceSource {
   static const _cookieName = 'ck_ml_sea_';
@@ -21,7 +22,7 @@ class AlipansouSearchSource implements ResourceSource {
   final int maxConcurrentResolutions;
   final Dio? _dio;
 
-  const AlipansouSearchSource({
+  AlipansouSearchSource({
     this.baseUrl = 'https://alipansou.com',
     this.maxResults = 120,
     this.resolveShareLinks = true,
@@ -38,6 +39,9 @@ class AlipansouSearchSource implements ResourceSource {
   @override
   int get trustScore => 62;
 
+  SearchResultCache? _resultCache;
+  SearchResultCache get _cache => _resultCache ??= SearchResultCache();
+
   static bool supports(String url) {
     final uri = _uriFromUrl(url);
     if (uri == null || uri.host.isEmpty) return false;
@@ -46,18 +50,23 @@ class AlipansouSearchSource implements ResourceSource {
   }
 
   @override
-  Future<SourceSearchResult> search(String query) async {
+  Future<SourceSearchResult> search(String query) {
     final trimmedQuery = query.trim();
     if (baseUrl.trim().isEmpty || trimmedQuery.isEmpty) {
-      return SourceSearchResult(
-        sourceId: id,
-        sourceLabel: label,
-        resources: const [],
-        total: 0,
-        elapsedMs: 0,
+      return Future.value(
+        SourceSearchResult(
+          sourceId: id,
+          sourceLabel: label,
+          resources: const [],
+          total: 0,
+          elapsedMs: 0,
+        ),
       );
     }
+    return _cache.search(trimmedQuery, () => _searchRemote(trimmedQuery));
+  }
 
+  Future<SourceSearchResult> _searchRemote(String trimmedQuery) async {
     final stopwatch = Stopwatch()..start();
     final response = await _getWithChallenge(
       '/search',
