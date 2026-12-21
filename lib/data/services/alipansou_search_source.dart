@@ -16,12 +16,16 @@ class AlipansouSearchSource implements ResourceSource {
   final String baseUrl;
   final int maxResults;
   final bool resolveShareLinks;
+
+  /// 解析 /cv/{token} 分享链接的最大并发数，避免瞬时上百请求触发风控。
+  final int maxConcurrentResolutions;
   final Dio? _dio;
 
   const AlipansouSearchSource({
     this.baseUrl = 'https://alipansou.com',
     this.maxResults = 120,
     this.resolveShareLinks = true,
+    this.maxConcurrentResolutions = 8,
     Dio? dio,
   }) : _dio = dio;
 
@@ -62,9 +66,7 @@ class AlipansouSearchSource implements ResourceSource {
     final html = response.data ?? '';
     final items = _parseSearchHtml(html).take(maxResults).toList();
 
-    final resources = await Future.wait(
-      items.map((item) => _resourceFromItem(item)),
-    );
+    final resources = await _resolveItems(items);
 
     stopwatch.stop();
     return SourceSearchResult(
@@ -193,11 +195,42 @@ class AlipansouSearchSource implements ResourceSource {
     }
   }
 
+  /// 并发闸：最多 [maxConcurrentResolutions] 个 /cv/{token} 解析同时进行，
+  /// 单条失败降级为下载页链接，不影响其他条目。
+  Future<List<Resource>> _resolveItems(List<_AlipansouItem> items) async {
+    final results = List<Resource?>.filled(items.length, null);
+    var nextIndex = 0;
+
+    Future<void> worker() async {
+      while (nextIndex < items.length) {
+        final index = nextIndex++;
+        try {
+          results[index] = await _resourceFromItem(items[index]);
+        } on Object {
+          results[index] = _resourceFromShareUrl(
+            items[index],
+            items[index].downloadUrl,
+          );
+        }
+      }
+    }
+
+    final workerCount = items.length < maxConcurrentResolutions
+        ? items.length
+        : maxConcurrentResolutions;
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+    return results.whereType<Resource>().toList();
+  }
+
   Future<Resource> _resourceFromItem(_AlipansouItem item) async {
     final shareUrl = resolveShareLinks
         ? await _resolveShareUrl(item) ?? item.downloadUrl
         : item.downloadUrl;
 
+    return _resourceFromShareUrl(item, shareUrl);
+  }
+
+  Resource _resourceFromShareUrl(_AlipansouItem item, String shareUrl) {
     return Resource(
       id: 'remote_alipansou_${base64Url.encode(utf8.encode(shareUrl)).replaceAll('=', '')}',
       title: item.title,
