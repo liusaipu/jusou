@@ -6,9 +6,7 @@
     "enable_remote": true,
     "remote_urls": [
       "https://so.252035.xyz",
-      "alipansou.com",
-      "zysou.com",
-      "soupan.xyz"
+      "alipansou.com"
     ],
     "dark_mode": false,
     "telegram_channels": []

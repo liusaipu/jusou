@@ -6,14 +6,34 @@ import '../models/resource.dart';
 import 'dio_factory.dart';
 import 'resource_source.dart';
 
+/// 通用远程搜索源，兼容 PanSou（github.com/fish2018/pansou）协议：
+/// 优先 POST /api/search {"kw": "..."}，对只支持旧式 GET /api/search?kw=
+/// 的源自动回退，两种方式的响应格式一致（data.merged_by_type / data.results）。
 class RemoteSearchSource implements ResourceSource {
   final String baseUrl;
   final int maxResults;
 
-  RemoteSearchSource({this.baseUrl = '', this.maxResults = 120});
+  /// PanSou 开启认证时需要的 JWT（Authorization: Bearer），默认关闭。
+  final String? authToken;
+  final Dio? _dio;
+
+  RemoteSearchSource({
+    this.baseUrl = '',
+    this.maxResults = 120,
+    this.authToken,
+    Dio? dio,
+  }) : _dio = dio;
 
   @override
-  String get id => 'remote:generic';
+  String get id {
+    final trimmed = baseUrl.trim();
+    if (trimmed.isEmpty) return 'remote:generic';
+    final uri = Uri.tryParse(
+      trimmed.contains('://') ? trimmed : 'https://$trimmed',
+    );
+    final host = uri?.host ?? '';
+    return host.isEmpty ? 'remote:generic' : 'remote:generic:$host';
+  }
 
   @override
   String get label => '远程搜索';
@@ -32,20 +52,30 @@ class RemoteSearchSource implements ResourceSource {
         elapsedMs: 0,
       );
     }
+    final kw = query.trim();
+    return _searchRemote(kw);
+  }
 
-    final dio = DioFactory.create(baseUrl: baseUrl);
+  Future<SourceSearchResult> _searchRemote(String kw) async {
+    final dio = _dio ?? DioFactory.create(baseUrl: baseUrl);
 
     final stopwatch = Stopwatch()..start();
-    final response = await dio.get<dynamic>(
-      '/api/search',
-      queryParameters: {'kw': query.trim()},
-      options: Options(
-        responseType: ResponseType.json,
-        validateStatus: (status) => status != null && status < 500,
-      ),
-    );
+    var response = await _postSearch(dio, kw);
+    final status = response.statusCode ?? 0;
 
-    final body = _decodeResponse(response.data);
+    Map<String, dynamic> body;
+    if (status >= 400) {
+      // 旧式源只暴露 GET /api/search?kw=，POST 返回 404/405 等明确失败时回退。
+      response = await _getSearch(dio, kw);
+      body = _decodeResponse(response.data);
+    } else {
+      try {
+        body = _decodeResponse(response.data);
+      } on FormatException {
+        response = await _getSearch(dio, kw);
+        body = _decodeResponse(response.data);
+      }
+    }
     final resources = _parseResources(body).take(maxResults).toList();
 
     stopwatch.stop();
@@ -58,12 +88,40 @@ class RemoteSearchSource implements ResourceSource {
     );
   }
 
+  Future<Response<dynamic>> _postSearch(Dio dio, String kw) {
+    return dio.post<dynamic>(
+      '/api/search',
+      data: {'kw': kw},
+      options: _requestOptions(),
+    );
+  }
+
+  Future<Response<dynamic>> _getSearch(Dio dio, String kw) {
+    return dio.get<dynamic>(
+      '/api/search',
+      queryParameters: {'kw': kw},
+      options: _requestOptions(),
+    );
+  }
+
+  Options _requestOptions() {
+    final token = authToken?.trim();
+    return Options(
+      responseType: ResponseType.json,
+      validateStatus: (status) => status != null && status < 500,
+      headers: token != null && token.isNotEmpty
+          ? {'Authorization': 'Bearer $token'}
+          : null,
+    );
+  }
+
   Map<String, dynamic> _decodeResponse(dynamic data) {
     if (data is Map<String, dynamic>) return data;
     if (data is String && data.trim().isNotEmpty) {
       if (_looksLikeHtml(data)) {
         throw const FormatException(
-          '远程地址返回的是网页，不是 Jusou JSON API。请使用 /api/search?kw=... 兼容接口，或为该站点添加专用适配器。',
+          '远程地址返回的是网页，不是 Jusou JSON API。请使用 PanSou 兼容接口'
+          '（POST /api/search 或 GET /api/search?kw=...），或为该站点添加专用适配器。',
         );
       }
       final decoded = jsonDecode(data);
@@ -133,7 +191,7 @@ class RemoteSearchSource implements ResourceSource {
       fileSize: _extractFileSize(note),
       source: 'remote:$source',
       updatedAt: _parseDateTime(item['datetime']),
-      mergedSources: const ['remote:generic'],
+      mergedSources: [id],
     );
   }
 
