@@ -9,6 +9,8 @@ import 'link_validator.dart';
 import 'local_index_source.dart';
 import 'remote_search_source.dart';
 import 'resource_aggregator.dart';
+import 'resource_deduper.dart';
+import 'resource_ranker.dart';
 import 'resource_source.dart';
 
 class ResourceSearchResponse {
@@ -49,18 +51,25 @@ class SourceStatus {
 
 /// Jusou 资源数据库服务
 /// 聚合本地索引、社区索引或远程 API adapter 后统一返回结果。
-/// 远程源采用顺序 fallback：主源无结果时依次尝试备用地址。
+/// 远程源 fallback：主聚合结果不足时并行查询其余远程地址，合并去重后返回。
 class ResourceService {
+  /// 主聚合结果少于此数量时触发备用远程源。
+  static const int minPrimaryResults = 3;
+
   final ResourceAggregator _aggregator;
   final List<String> _remoteUrls;
+  final ResourceSource Function(String url) _remoteSourceFactory;
+  final Map<String, ResourceSource> _backupSourceCache = {};
 
   ResourceService({
     List<ResourceSource>? sources,
     ResourceAggregator? aggregator,
     bool? enableRemote,
     List<String>? remoteUrls,
+    ResourceSource Function(String url)? remoteSourceFactory,
   }) : _remoteUrls =
            remoteUrls ?? _resolveRemoteUrls(enableRemote: enableRemote),
+       _remoteSourceFactory = remoteSourceFactory ?? _remoteSourceForUrl,
        _aggregator =
            aggregator ??
            ResourceAggregator(
@@ -69,6 +78,8 @@ class ResourceService {
                  _buildSources(
                    enableRemote: enableRemote,
                    remoteUrls: remoteUrls,
+                   remoteSourceFactory:
+                       remoteSourceFactory ?? _remoteSourceForUrl,
                  ),
            );
 
@@ -109,36 +120,73 @@ class ResourceService {
     );
   }
 
-  /// 搜索资源：主源 -> 备用源顺序 fallback
+  /// 搜索资源：主聚合结果不足时并行查询备用远程源并合并去重。
   Future<ResourceSearchResponse> searchDetailed(String query) async {
     final result = await _aggregator.search(query);
 
-    if (_shouldTryBackup(result)) {
-      for (int i = 1; i < _remoteUrls.length; i++) {
-        final backupUrl = _remoteUrls[i].trim();
-        if (backupUrl.isEmpty) continue;
-
-        final backupAggregator = _buildAggregatorWithRemoteUrl(backupUrl);
-        final backupResult = await backupAggregator.search(query);
-
-        if (backupResult.total > 0) {
-          return ResourceSearchResponse(
-            results: backupResult.resources,
-            total: backupResult.total,
-            totalBeforeDedupe: backupResult.totalBeforeDedupe,
-            elapsedMs: result.elapsedMs + backupResult.elapsedMs,
-            sourceStatuses: _sourceStatusesFromResult(backupResult),
-          );
-        }
-      }
+    final backupSources = _shouldTryBackup(result) ? _backupSources() : null;
+    if (backupSources == null || backupSources.isEmpty) {
+      return ResourceSearchResponse(
+        results: result.resources,
+        total: result.total,
+        totalBeforeDedupe: result.totalBeforeDedupe,
+        elapsedMs: result.elapsedMs,
+        sourceStatuses: _sourceStatusesFromResult(_aggregator.sources, result),
+      );
     }
 
+    // 备用远程源并行扇出（ResourceAggregator 内部 Future.wait），不重复搜本地源。
+    final backupResult = await ResourceAggregator(
+      sources: backupSources,
+    ).search(query);
+    final allSources = [..._aggregator.sources, ...backupSources];
+    final elapsedMs = result.elapsedMs + backupResult.elapsedMs;
+    final totalBeforeDedupe =
+        result.totalBeforeDedupe + backupResult.totalBeforeDedupe;
+
+    if (backupResult.total == 0) {
+      return ResourceSearchResponse(
+        results: result.resources,
+        total: result.total,
+        totalBeforeDedupe: totalBeforeDedupe,
+        elapsedMs: elapsedMs,
+        sourceStatuses: _sourceStatusesFromResult(
+          allSources,
+          _combineResults(
+            result,
+            backupResult,
+            resources: result.resources,
+            total: result.total,
+            totalBeforeDedupe: totalBeforeDedupe,
+            elapsedMs: elapsedMs,
+          ),
+        ),
+      );
+    }
+
+    final deduped = const ResourceDeduper().dedupe([
+      ...result.resources,
+      ...backupResult.resources,
+    ]);
+    final ranked = const ResourceRanker().rank(
+      deduped,
+      query: query.trim(),
+      sources: allSources,
+    );
+    final combined = _combineResults(
+      result,
+      backupResult,
+      resources: ranked,
+      total: ranked.length,
+      totalBeforeDedupe: totalBeforeDedupe,
+      elapsedMs: elapsedMs,
+    );
     return ResourceSearchResponse(
-      results: result.resources,
-      total: result.total,
-      totalBeforeDedupe: result.totalBeforeDedupe,
-      elapsedMs: result.elapsedMs,
-      sourceStatuses: _sourceStatusesFromResult(result),
+      results: ranked,
+      total: ranked.length,
+      totalBeforeDedupe: totalBeforeDedupe,
+      elapsedMs: elapsedMs,
+      sourceStatuses: _sourceStatusesFromResult(allSources, combined),
     );
   }
 
@@ -167,18 +215,43 @@ class ResourceService {
   }
 
   static bool _shouldTryBackup(AggregatedSearchResult result) =>
-      result.total == 0;
+      result.total < minPrimaryResults;
 
-  ResourceAggregator _buildAggregatorWithRemoteUrl(String url) {
-    final remoteSource = _remoteSourceForUrl(url);
-    final baseSources = _aggregator.sources
-        .where((s) => !s.id.startsWith('remote:'))
-        .toList();
-    return ResourceAggregator(sources: [remoteSource, ...baseSources]);
+  /// 备用远程源按 URL 记忆化：同一进程内重复搜索可命中源内部的 TTL 缓存。
+  List<ResourceSource> _backupSources() {
+    return [
+      for (final url in _remoteUrls.skip(1))
+        if (url.trim().isNotEmpty)
+          _backupSourceCache.putIfAbsent(
+            url.trim(),
+            () => _remoteSourceFactory(url.trim()),
+          ),
+    ];
   }
 
-  List<SourceStatus> _sourceStatusesFromResult(AggregatedSearchResult result) {
-    return _aggregator.sources.map((source) {
+  static AggregatedSearchResult _combineResults(
+    AggregatedSearchResult primary,
+    AggregatedSearchResult backup, {
+    required List<Resource> resources,
+    required int total,
+    required int totalBeforeDedupe,
+    required int elapsedMs,
+  }) {
+    return AggregatedSearchResult(
+      resources: resources,
+      totalBeforeDedupe: totalBeforeDedupe,
+      total: total,
+      elapsedMs: elapsedMs,
+      sourceResults: [...primary.sourceResults, ...backup.sourceResults],
+      failures: [...primary.failures, ...backup.failures],
+    );
+  }
+
+  List<SourceStatus> _sourceStatusesFromResult(
+    List<ResourceSource> sources,
+    AggregatedSearchResult result,
+  ) {
+    return sources.map((source) {
       final successes = result.sourceResults.where((item) {
         return item.sourceId == source.id;
       }).toList();
@@ -224,6 +297,7 @@ class ResourceService {
   static List<ResourceSource> _buildSources({
     bool? enableRemote,
     List<String>? remoteUrls,
+    required ResourceSource Function(String url) remoteSourceFactory,
   }) {
     final home =
         Platform.environment['HOME'] ??
@@ -251,7 +325,7 @@ class ResourceService {
       if (urls.isNotEmpty) {
         final trimmed = urls.first.trim();
         if (trimmed.isNotEmpty) {
-          sources.add(_remoteSourceForUrl(trimmed));
+          sources.add(remoteSourceFactory(trimmed));
         }
       }
     }

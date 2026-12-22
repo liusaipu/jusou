@@ -66,7 +66,11 @@ class ResourceDeduper {
 
     return selected.copyWith(
       posterUrl: posterUrl.isEmpty ? null : posterUrl,
-      duplicateCount: group.length,
+      // 累加而非直接取 group.length：对已去重的结果再次去重时保留原有的重复计数。
+      duplicateCount: group.fold<int>(
+        0,
+        (total, resource) => total + resource.duplicateCount,
+      ),
       mergedSources: sources,
     );
   }

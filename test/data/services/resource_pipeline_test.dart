@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -374,7 +376,7 @@ void main() {
 
     test('remote source ids are prefixed so multiple adapters can coexist', () {
       expect(RemoteSearchSource().id, 'remote:generic');
-      expect(const AlipansouSearchSource().id, 'remote:alipansou');
+      expect(AlipansouSearchSource().id, 'remote:alipansou');
     });
 
     test('exposes per-source status and failures', () async {
@@ -413,6 +415,300 @@ void main() {
             .firstWhere((status) => status.sourceId == 'remote')
             .level,
         SourceStatusLevel.failure,
+      );
+    });
+
+    test('queries backup remote urls in parallel and merges deduped results', () async {
+      final local = _QueryAwareFakeSource(
+        id: 'local',
+        label: '本地',
+        trustScore: 70,
+        resourcesByQuery: const {},
+      );
+      const primaryRemote = _FakeSource(
+        id: 'remote:generic:primary.test',
+        label: '主远程',
+        trustScore: 64,
+        resources: [],
+      );
+
+      // 两个备用源都到达后才放行：串行执行会卡死超时，并行才能完成。
+      final gate = Completer<void>();
+      var startedCount = 0;
+      void onStart() {
+        startedCount++;
+        if (startedCount == 2) gate.complete();
+      }
+
+      Future<void> waitForGate() =>
+          gate.future.timeout(const Duration(seconds: 10));
+
+      final backup1 = _GatedFakeSource(
+        id: 'remote:generic:b1.test',
+        label: '备用1',
+        trustScore: 64,
+        onStart: onStart,
+        gate: waitForGate,
+        resources: [
+          _resource(
+            id: 'b1a',
+            title: '繁花',
+            shareUrl: 'https://www.aliyundrive.com/s/shared123',
+            source: 'remote:generic:b1.test',
+          ),
+        ],
+      );
+      final backup2 = _GatedFakeSource(
+        id: 'remote:generic:b2.test',
+        label: '备用2',
+        trustScore: 64,
+        onStart: onStart,
+        gate: waitForGate,
+        resources: [
+          _resource(
+            id: 'b2a',
+            title: '繁花 阿里云盘',
+            shareUrl: 'https://www.alipan.com/s/shared123',
+            source: 'remote:generic:b2.test',
+          ),
+          _resource(
+            id: 'b2b',
+            title: '繁花 4K',
+            shareUrl: 'https://pan.baidu.com/s/fanhua4k',
+            source: 'remote:generic:b2.test',
+          ),
+        ],
+      );
+
+      final service = ResourceService(
+        sources: [local, primaryRemote],
+        remoteUrls: const [
+          'https://primary.test',
+          'https://b1.test',
+          'https://b2.test',
+        ],
+        remoteSourceFactory: (url) =>
+            url.contains('b1') ? backup1 : backup2,
+      );
+
+      final response = await service.searchDetailed('繁花');
+
+      expect(startedCount, 2);
+      // 同一分享在两个备用源去重合并，加上独立链接共 2 条。
+      expect(response.total, 2);
+      final merged = response.results.firstWhere(
+        (resource) => resource.duplicateCount > 1,
+      );
+      expect(
+        merged.mergedSources,
+        containsAll(['remote:generic:b1.test', 'remote:generic:b2.test']),
+      );
+      // 本地源只在主聚合搜一次，fallback 不再重复搜索。
+      expect(local.queries, ['繁花']);
+      // 备用源状态按各自的 sources 列表映射，label 不再错位。
+      final statusById = {
+        for (final status in response.sourceStatuses) status.sourceId: status,
+      };
+      expect(statusById.keys, containsAll([
+        'local',
+        'remote:generic:primary.test',
+        'remote:generic:b1.test',
+        'remote:generic:b2.test',
+      ]));
+      expect(statusById['remote:generic:b1.test']!.sourceLabel, '备用1');
+      expect(
+        statusById['remote:generic:b1.test']!.level,
+        SourceStatusLevel.success,
+      );
+      expect(
+        statusById['remote:generic:b2.test']!.level,
+        SourceStatusLevel.success,
+      );
+      expect(
+        statusById['remote:generic:primary.test']!.level,
+        SourceStatusLevel.empty,
+      );
+    });
+
+    test('skips backup remote urls when primary results are sufficient', () async {
+      var factoryCalled = false;
+      final service = ResourceService(
+        sources: [
+          _FakeSource(
+            id: 'local',
+            label: '本地',
+            trustScore: 70,
+            resources: [
+              _resource(
+                id: 'a',
+                title: '繁花',
+                shareUrl: 'https://www.alipan.com/s/fanhua1',
+                source: 'local',
+              ),
+              _resource(
+                id: 'b',
+                title: '繁花',
+                shareUrl: 'https://www.alipan.com/s/fanhua2',
+                source: 'local',
+              ),
+              _resource(
+                id: 'c',
+                title: '繁花',
+                shareUrl: 'https://www.alipan.com/s/fanhua3',
+                source: 'local',
+              ),
+            ],
+          ),
+        ],
+        remoteUrls: const ['https://primary.test', 'https://b1.test'],
+        remoteSourceFactory: (url) {
+          factoryCalled = true;
+          return const _FakeSource(
+            id: 'remote:generic:b1.test',
+            label: '备用1',
+            trustScore: 64,
+            resources: [],
+          );
+        },
+      );
+
+      final response = await service.searchDetailed('繁花');
+
+      expect(factoryCalled, isFalse);
+      expect(response.total, 3);
+    });
+  });
+
+  group('RemoteSearchSource', () {
+    Map<String, dynamic> pansouPayload() {
+      return {
+        'code': 0,
+        'message': 'success',
+        'data': {
+          'total': 2,
+          'merged_by_type': {
+            'aliyun': [
+              {
+                'url': 'https://www.alipan.com/s/godfather123',
+                'password': 'ab12',
+                'note': '教父 The.Godfather.1972.1080p.BluRay 3.38GB',
+                'datetime': '2024-12-26T00:00:00Z',
+                'source': 'plugin:test',
+              },
+            ],
+            'baidu': [
+              {
+                'url': 'https://pan.baidu.com/s/godfather2',
+                'password': '',
+                'note': '教父2 1974 13.37GB',
+                'datetime': '2025-01-04T00:00:00Z',
+                'source': 'tg:channel',
+              },
+            ],
+          },
+        },
+      };
+    }
+
+    test('queries PanSou-compatible APIs with POST first', () async {
+      final methods = <String>[];
+      final dio = Dio(BaseOptions(baseUrl: 'https://pansou.example.test'))
+        ..httpClientAdapter = _FakeHttpClientAdapter((options) {
+          methods.add(options.method);
+          if (options.method == 'POST' && options.path == '/api/search') {
+            return ResponseBody.fromString(
+              jsonEncode(pansouPayload()),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          return ResponseBody.fromString('Not Found', 404);
+        });
+      final source = RemoteSearchSource(
+        baseUrl: 'https://pansou.example.test',
+        dio: dio,
+      );
+
+      final result = await source.search('教父');
+
+      expect(methods, ['POST']);
+      expect(result.resources, hasLength(2));
+      final aliyun = result.resources.first;
+      expect(aliyun.shareUrl, 'https://www.alipan.com/s/godfather123');
+      expect(aliyun.sharePwd, 'ab12');
+      expect(aliyun.title, contains('教父'));
+      expect(aliyun.source, 'remote:plugin:test');
+      expect(aliyun.updatedAt, DateTime.utc(2024, 12, 26));
+      expect(result.resources.last.shareUrl, 'https://pan.baidu.com/s/godfather2');
+    });
+
+    test('falls back to GET when POST is not supported', () async {
+      final methods = <String>[];
+      final dio = Dio(BaseOptions(baseUrl: 'https://legacy.example.test'))
+        ..httpClientAdapter = _FakeHttpClientAdapter((options) {
+          methods.add(options.method);
+          if (options.method == 'POST') {
+            return ResponseBody.fromString('Method Not Allowed', 405);
+          }
+          expect(options.queryParameters['kw'], '教父');
+          return ResponseBody.fromString(
+            jsonEncode(pansouPayload()),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        });
+      final source = RemoteSearchSource(
+        baseUrl: 'https://legacy.example.test',
+        dio: dio,
+      );
+
+      final result = await source.search('教父');
+
+      expect(methods, ['POST', 'GET']);
+      expect(result.resources, hasLength(2));
+    });
+
+    test('caches remote results within the TTL window', () async {
+      var postCount = 0;
+      final dio = Dio(BaseOptions(baseUrl: 'https://pansou.example.test'))
+        ..httpClientAdapter = _FakeHttpClientAdapter((options) {
+          postCount++;
+          return ResponseBody.fromString(
+            jsonEncode(pansouPayload()),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        });
+      final source = RemoteSearchSource(
+        baseUrl: 'https://pansou.example.test',
+        dio: dio,
+      );
+
+      final first = await source.search('繁花');
+      final second = await source.search('繁花');
+      final other = await source.search('狂飙');
+
+      expect(postCount, 2);
+      expect(first.resources, hasLength(2));
+      expect(second.resources, hasLength(2));
+      expect(other.resources, hasLength(2));
+    });
+
+    test('source id carries the host so remote adapters stay distinct', () {
+      expect(RemoteSearchSource().id, 'remote:generic');
+      expect(
+        RemoteSearchSource(baseUrl: 'https://so.252035.xyz').id,
+        'remote:generic:so.252035.xyz',
+      );
+      expect(
+        RemoteSearchSource(baseUrl: 'pansou.example.com:8080').id,
+        'remote:generic:pansou.example.com',
       );
     });
   });
@@ -518,6 +814,73 @@ void main() {
       expect(resource.fileSize, '3.8GB');
       expect(resource.episodeCount, 13);
       expect(resource.updatedAt, DateTime(2026, 5, 10));
+    });
+
+    test('limits concurrent share link resolutions and isolates failures', () async {
+      const cardCount = 30;
+      const concurrencyLimit = 5;
+      final html = StringBuffer();
+      for (var i = 0; i < cardCount; i++) {
+        html.writeln('''
+          <a href="/s/token$i" target="_blank">
+            <van-card>
+              <template #title>
+                <div name="content-title">主角 $i (2026) 更新至13集</div>
+              </template>
+              <template #bottom>
+                <div>时间: 2026-05-10 &nbsp;&nbsp;格式: <b>文件夹</b> &nbsp;&nbsp;大小: 3.8G</div>
+              </template>
+            </van-card>
+          </a>
+        ''');
+      }
+
+      var inFlight = 0;
+      var peak = 0;
+      final dio = Dio(BaseOptions(baseUrl: 'https://alipansou.com'))
+        ..httpClientAdapter = _FakeHttpClientAdapter((options) async {
+          if (options.path == '/search') {
+            return ResponseBody.fromString(
+              html.toString(),
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+              },
+            );
+          }
+          if (options.path.startsWith('/cv/')) {
+            inFlight++;
+            if (inFlight > peak) peak = inFlight;
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+            inFlight--;
+            if (options.path == '/cv/token7') {
+              return ResponseBody.fromString('Server Error', 500);
+            }
+            final token = options.path.substring('/cv/'.length);
+            return ResponseBody.fromString(
+              '<a href="https://www.alipan.com/s/$token">Found</a>',
+              302,
+              headers: {
+                'location': ['https://www.alipan.com/s/$token'],
+              },
+            );
+          }
+          return ResponseBody.fromString('', 404);
+        });
+      final source = AlipansouSearchSource(
+        maxConcurrentResolutions: concurrencyLimit,
+        dio: dio,
+      );
+
+      final result = await source.search('主角');
+
+      expect(result.resources, hasLength(cardCount));
+      expect(peak, lessThanOrEqualTo(concurrencyLimit));
+      expect(peak, greaterThan(1));
+      final failed = result.resources.firstWhere(
+        (resource) => resource.title.contains('主角 7'),
+      );
+      expect(failed.shareUrl, 'https://alipansou.com/cv/token7');
     });
   });
 
@@ -914,7 +1277,7 @@ void main() {
 }
 
 class _FakeHttpClientAdapter implements HttpClientAdapter {
-  final ResponseBody Function(RequestOptions options) handler;
+  final FutureOr<ResponseBody> Function(RequestOptions options) handler;
 
   const _FakeHttpClientAdapter(this.handler);
 
@@ -986,6 +1349,43 @@ class _QueryAwareFakeSource implements ResourceSource {
   Future<SourceSearchResult> search(String query) async {
     queries.add(query);
     final resources = resourcesByQuery[query] ?? const <Resource>[];
+    return SourceSearchResult(
+      sourceId: id,
+      sourceLabel: label,
+      resources: resources,
+      total: resources.length,
+      elapsedMs: 0,
+    );
+  }
+}
+
+class _GatedFakeSource implements ResourceSource {
+  @override
+  final String id;
+
+  @override
+  final String label;
+
+  @override
+  final int trustScore;
+
+  final List<Resource> resources;
+  final void Function() onStart;
+  final Future<void> Function() gate;
+
+  const _GatedFakeSource({
+    required this.id,
+    required this.label,
+    required this.trustScore,
+    required this.resources,
+    required this.onStart,
+    required this.gate,
+  });
+
+  @override
+  Future<SourceSearchResult> search(String query) async {
+    onStart();
+    await gate();
     return SourceSearchResult(
       sourceId: id,
       sourceLabel: label,
