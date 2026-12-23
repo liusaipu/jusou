@@ -41,7 +41,11 @@ const _configFileTypeGroup = XTypeGroup(
 );
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, this.resourceService, this.libraryService});
+
+  /// 测试注入点；为 null 时按用户配置构建。
+  final ResourceService? resourceService;
+  final LocalLibraryService? libraryService;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -49,7 +53,8 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   final _searchController = TextEditingController();
-  final _libraryService = LocalLibraryService();
+  late final LocalLibraryService _libraryService =
+      widget.libraryService ?? LocalLibraryService();
 
   ResourceService _resourceService = ResourceService();
   int _searchGeneration = 0;
@@ -96,10 +101,12 @@ class _HomePageState extends State<HomePage> {
       _searchHistory = snapshot.searchHistory;
       _invalidReports = snapshot.invalidReports;
       _settings = snapshot.settings;
-      _resourceService = ResourceService(
-        enableRemote: snapshot.settings.enableRemote,
-        remoteUrls: snapshot.settings.remoteUrls,
-      );
+      _resourceService =
+          widget.resourceService ??
+          ResourceService(
+            enableRemote: snapshot.settings.enableRemote,
+            remoteUrls: snapshot.settings.remoteUrls,
+          );
       _isLoadingLibrary = false;
     });
 
@@ -168,10 +175,12 @@ class _HomePageState extends State<HomePage> {
       );
 
       // 重新加载 ResourceService 以包含新数据
-      _resourceService = ResourceService(
-        enableRemote: _settings.enableRemote,
-        remoteUrls: _settings.remoteUrls,
-      );
+      _resourceService =
+          widget.resourceService ??
+          ResourceService(
+            enableRemote: _settings.enableRemote,
+            remoteUrls: _settings.remoteUrls,
+          );
 
       // 如果当前有搜索词，刷新结果
       if (_searchController.text.trim().isNotEmpty) {
@@ -237,6 +246,8 @@ class _HomePageState extends State<HomePage> {
 
   void _clearSearchResults() {
     setState(() {
+      // 使进行中的搜索失效，避免旧结果在清空后重新落盘。
+      _searchGeneration++;
       _allResults = [];
       _sourceStatuses = [];
       _selectedProvider = _allProviderKey;
@@ -554,6 +565,7 @@ class _HomePageState extends State<HomePage> {
               child: IconButton(
                 onPressed: () {
                   _searchController.clear();
+                  _clearSearchResults();
                 },
                 icon: const Icon(Icons.close, size: 20),
               ),
